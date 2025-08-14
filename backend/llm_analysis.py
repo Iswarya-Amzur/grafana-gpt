@@ -1,4 +1,3 @@
-import openai
 import json
 import os
 from typing import Dict, List, Any
@@ -7,9 +6,14 @@ from dataclasses import dataclass
 from dotenv import load_dotenv
 import markdown
 from jinja2 import Template
+import google.generativeai as genai
+from google.generativeai.types import HarmCategory, HarmBlockThreshold
+import logging
 
 # Load environment variables
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 @dataclass
 class WidgetData:
@@ -21,24 +25,50 @@ class WidgetData:
     trend: str
     spike_time: str
     comments: str
-    raw_ocr_text: str = ""
+    raw_text: str = ""
     extracted_at: str = ""
 
 class GrafanaAnalysisLLM:
     """
-    LLM-powered analysis engine for Grafana widget data
+    LLM-powered analysis engine for Grafana widget data using Google Gemini
     """
     
     def __init__(self, api_key: str = None):
-        """Initialize with OpenAI API key"""
-        self.client = openai.OpenAI(
-            api_key=api_key or os.getenv("OPENAI_API_KEY")
+        """Initialize with Google API key for Gemini"""
+        self.api_key = api_key or os.getenv("GOOGLE_API_KEY")
+        if not self.api_key:
+            raise ValueError("GOOGLE_API_KEY environment variable is required")
+        
+        # Configure Gemini
+        genai.configure(api_key=self.api_key)
+        
+        # Model configuration from environment
+        self.model_name = os.getenv("LLM_MODEL", "gemini-1.5-pro")
+        self.temperature = float(os.getenv("LLM_TEMPERATURE", "0.3"))
+        self.max_tokens = int(os.getenv("LLM_MAX_TOKENS", "4000"))
+        
+        # Initialize Gemini model
+        self.model = genai.GenerativeModel(
+            model_name=self.model_name,
+            generation_config=genai.types.GenerationConfig(
+                temperature=self.temperature,
+                max_output_tokens=self.max_tokens,
+                top_p=0.8,
+                top_k=40
+            ),
+            safety_settings={
+                HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+                HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+                HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+                HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+            }
         )
-        self.model = "gpt-4o"  # Using GPT-4o for better analysis
+        
+        logger.info(f"Initialized Gemini model: {self.model_name}")
         
     def create_analysis_prompt(self, widgets_data: List[WidgetData]) -> str:
         """
-        Create a comprehensive analysis prompt for LLM
+        Create a comprehensive analysis prompt for Gemini
         """
         
         # Convert widget data to JSON for the prompt
@@ -53,10 +83,10 @@ class GrafanaAnalysisLLM:
                 "trend": widget.trend,
                 "spike_time": widget.spike_time,
                 "comments": widget.comments,
-                "raw_text": widget.raw_ocr_text
+                "raw_text": widget.raw_text
             })
         
-        system_prompt = """
+        prompt = f"""
 You are an expert DevOps and Infrastructure Monitoring Analyst with deep expertise in Grafana, system performance monitoring, and incident analysis. You have been asked to analyze monitoring widget data extracted from Grafana screenshots.
 
 Your task is to:
@@ -65,56 +95,6 @@ Your task is to:
 3. Provide actionable recommendations
 4. Generate a comprehensive markdown report
 
-Please provide analysis in the following format:
-
-## 📊 Widget Analysis Summary
-
-### Per-Widget Analysis Table
-| Widget Name | Category | Current Value | Min/Max | Trend | Status | Key Observations |
-|-------------|----------|---------------|---------|-------|--------|------------------|
-| [Fill for each widget] | | | | | | |
-
-## 🔍 Detailed Analysis
-
-### Infrastructure Widgets
-[Analyze infrastructure-related widgets]
-
-### System Widgets  
-[Analyze system-related widgets]
-
-## ⚠️ Critical Issues & Alerts
-[List any critical issues that need immediate attention]
-
-## 🛠️ Recommendations
-
-### Immediate Actions (< 1 hour)
-- [List urgent actions]
-
-### Short-term Actions (< 24 hours)
-- [List short-term improvements]
-
-### Long-term Optimizations (< 1 week)
-- [List strategic improvements]
-
-## 📈 Performance Insights
-[Provide insights about overall system health and performance patterns]
-
-## 🎯 Key Metrics Summary
-- **Total Widgets Analyzed**: X
-- **Widgets with Issues**: X
-- **Critical Alerts**: X
-- **Performance Score**: X/10
-
-Analysis Guidelines:
-- Focus on actionable insights
-- Identify correlations between metrics
-- Consider normal vs abnormal ranges for each metric type
-- Provide context-aware recommendations
-- Use appropriate monitoring terminology
-- Include severity levels (Critical, Warning, Info)
-"""
-
-        user_prompt = f"""
 Please analyze the following Grafana monitoring data:
 
 ```json
@@ -135,47 +115,49 @@ Consider:
 Generate a comprehensive markdown report following the specified format.
 """
 
-        return system_prompt, user_prompt
+        return prompt
     
     def analyze_widgets(self, widgets_data: List[WidgetData]) -> Dict[str, Any]:
         """
-        Analyze widgets using LLM and return structured results
+        Analyze widgets using Gemini and return structured results
         """
         try:
             # Create the analysis prompt
-            system_prompt, user_prompt = self.create_analysis_prompt(widgets_data)
+            prompt = self.create_analysis_prompt(widgets_data)
             
-            # Call OpenAI API
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt}
-                ],
-                temperature=0.3,  # Lower temperature for more consistent analysis
-                max_tokens=4000,
-                timeout=60
-            )
+            logger.info("Sending request to Gemini...")
+            
+            # Fix this line - use generate_content instead of generate
+            response = self.model.generate_content(prompt)
+            
+            if not response.text:
+                raise Exception("Empty response from Gemini")
             
             # Extract the markdown response
-            analysis_markdown = response.choices[0].message.content
+            analysis_markdown = response.text
             
             # Parse the response to extract structured data
             structured_analysis = self._parse_analysis_response(analysis_markdown)
+            
+            # Estimate token usage (Gemini doesn't provide exact count)
+            estimated_tokens = self._estimate_tokens(prompt, analysis_markdown)
+            
+            logger.info(f"Gemini analysis completed. Estimated tokens: {estimated_tokens}")
             
             return {
                 "success": True,
                 "analysis": {
                     "raw_markdown": analysis_markdown,
                     "structured_data": structured_analysis,
-                    "model_used": self.model,
+                    "model_used": self.model_name,
                     "analyzed_at": datetime.now().isoformat(),
                     "widget_count": len(widgets_data),
-                    "tokens_used": response.usage.total_tokens if response.usage else 0
+                    "tokens_used": estimated_tokens
                 }
             }
             
         except Exception as e:
+            logger.error(f"Gemini analysis failed: {e}")
             return {
                 "success": False,
                 "error": str(e),
@@ -184,7 +166,7 @@ Generate a comprehensive markdown report following the specified format.
     
     def _parse_analysis_response(self, markdown_text: str) -> Dict[str, Any]:
         """
-        Parse the LLM response to extract structured data
+        Parse the Gemini response to extract structured data
         """
         try:
             structured = {
@@ -201,7 +183,6 @@ Generate a comprehensive markdown report following the specified format.
             
             lines = markdown_text.split('\n')
             current_section = None
-            current_list = None
             
             for line in lines:
                 line = line.strip()
@@ -228,11 +209,18 @@ Generate a comprehensive markdown report following the specified format.
                         structured["issues"].append(item)
                     elif current_section in ["immediate", "short_term", "long_term"]:
                         structured["recommendations"][current_section].append(item)
-            
+        
             return structured
             
         except Exception as e:
+            logger.warning(f"Structured parsing failed: {e}")
             return {"parse_error": str(e)}
+
+    def _estimate_tokens(self, prompt: str, response: str) -> int:
+        """Estimate token usage (rough approximation for Gemini)"""
+        # Rough estimation: 1 token ≈ 4 characters for English text
+        total_chars = len(prompt) + len(response)
+        return total_chars // 4
 
 class MarkdownReportGenerator:
     """
@@ -374,7 +362,7 @@ def test_llm_analysis():
             trend="Spiking",
             spike_time="11:05 AM",
             comments="",
-            raw_ocr_text="CPU Usage 75% spike detected at 11:05 AM"
+            raw_text="CPU Usage 75% spike detected at 11:05 AM"
         ),
         WidgetData(
             widget_name="Memory Usage",
@@ -385,7 +373,7 @@ def test_llm_analysis():
             trend="Rising",
             spike_time="",
             comments="",
-            raw_ocr_text="Memory Usage 6.2 GB rising trend"
+            raw_text="Memory Usage 6.2 GB rising trend"
         )
     ]
     
@@ -395,8 +383,8 @@ def test_llm_analysis():
         print("LLM Analyzer initialized")
         
         # Test prompt generation
-        system_prompt, user_prompt = analyzer.create_analysis_prompt(test_widgets)
-        print(f"Generated prompts - System: {len(system_prompt)} chars, User: {len(user_prompt)} chars")
+        prompt = analyzer.create_analysis_prompt(test_widgets)
+        print(f"Generated prompt - Length: {len(prompt)} chars")
         
         # Test report generator
         report_gen = MarkdownReportGenerator()

@@ -1,0 +1,2 @@
+2025-08-13 09:22:37,744 - llm_analysis - INFO - Initialized Gemini model: gemini-1.5-flash
+2025-08-13 09:22:37,745 - excel_export - INFO - Excel output directory: D:\grafanavscode\reports

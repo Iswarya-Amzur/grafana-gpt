@@ -1,6 +1,13 @@
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException
+import logging
+import sys
+from datetime import datetime
+import os
+from pathlib import Path
+import uvicorn
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 import cv2
 import numpy as np
 import pytesseract
@@ -14,14 +21,33 @@ from datetime import datetime
 from pathlib import Path
 from dotenv import load_dotenv
 
-# Load environment variables from .env file
+# Configure logging at the top
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler('backend.log')
+    ]
+)
+
+# Create logger
+logger = logging.getLogger(__name__)
+
+# Set specific loggers to DEBUG level
+logging.getLogger("uvicorn.error").setLevel(logging.INFO)
+logging.getLogger("uvicorn.access").setLevel(logging.INFO)
+
+# Load environment variables
 load_dotenv()
 
 # Import our new modules
 from llm_analysis import GrafanaAnalysisLLM, MarkdownReportGenerator, WidgetData
-from multi_widget_detector import MultiWidgetDetector, ExtractedWidget
-from excel_export import ExcelReportGenerator
+from multi_widget_detector import MultiWidgetDetector, ExtractedWidget, WidgetRegion
+from excel_export import ExcelReportGenerator, _normalize_category
 from email_notification import EmailNotificationService, EmailRecipient
+from structured_data_processor import StructuredDataProcessor, StructuredWidget, StructuredDataResult
+from dataclasses import asdict
 
 app = FastAPI(title="Grafana Screenshot OCR & LLM Analysis API", version="2.0.0")
 
@@ -39,144 +65,120 @@ REPORTS_DIR = Path("./reports")
 REPORTS_DIR.mkdir(exist_ok=True)
 
 class GrafanaOCR:
-    def __init__(self):
-        # Configure pytesseract if needed (uncomment and adjust path if required)
-        # pytesseract.pytesseract.tesseract_cmd = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
-        pass
+    """
+    OCR processor for Grafana widgets with improved text recognition
+    """
+    
+    def __init__(self, confidence_threshold=30):
+        """Initialize with OCR confidence threshold"""
+        self.confidence_threshold = confidence_threshold
+        self.ocr_tool = pytesseract.pytesseract
+        self.ocr_tool.tesseract_cmd = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
+        
+    def extract_text_with_confidence(self, image: np.ndarray) -> str:
+        """Extract text from image with confidence filtering"""
+        # Use multiple OCR configurations to improve recognition
+        configs = [
+            '--psm 11 --oem 3',  # Sparse text with OSD
+            '--psm 6 --oem 3',   # Assume a single uniform block of text
+            '--psm 4 --oem 3'    # Assume a single column of text
+        ]
+        
+        results = []
+        for config in configs:
+            try:
+                ocr_data = pytesseract.image_to_data(
+                    image, 
+                    config=config, 
+                    output_type=pytesseract.Output.DICT
+                )
+                
+                # Filter by confidence and build text
+                text_parts = []
+                for i in range(len(ocr_data['text'])):
+                    conf = int(ocr_data['conf'][i])
+                    text = ocr_data['text'][i].strip()
+                    
+                    if conf >= self.confidence_threshold and text:
+                        text_parts.append(text)
+                
+                if text_parts:
+                    results.append(" ".join(text_parts))
+            except Exception:
+                continue
+                
+        # Use the result with the most text
+        if results:
+            return max(results, key=len)
+        return ""
     
     def preprocess_image(self, image: np.ndarray) -> np.ndarray:
-        """Preprocess image for better OCR results"""
-        # Convert to grayscale
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        """Enhanced preprocessing to improve OCR accuracy"""
+        # Resize if image is too small
+        h, w = image.shape[:2]
+        if h < 300 or w < 300:
+            scale = max(1, 300/h, 300/w)
+            image = cv2.resize(image, (0, 0), fx=scale, fy=scale)
         
-        # Apply denoising
-        denoised = cv2.fastNlMeansDenoising(gray)
+        # Convert to grayscale
+        if len(image.shape) == 3:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = image.copy()
         
         # Apply adaptive thresholding
         thresh = cv2.adaptiveThreshold(
-            denoised, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2
+            gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, 
+            cv2.THRESH_BINARY, 11, 2
         )
         
-        # Morphological operations to clean up
-        kernel = np.ones((2, 2), np.uint8)
-        cleaned = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
+        # Denoise
+        denoised = cv2.fastNlMeansDenoising(thresh, None, 10, 7, 21)
         
-        return cleaned
-    
-    def extract_text_with_confidence(self, image: np.ndarray) -> str:
-        """Extract text using OCR with confidence scoring"""
-        try:
-            # Get detailed OCR data
-            data = pytesseract.image_to_data(image, output_type=pytesseract.Output.DICT)
+        # Try inverting the image to handle light text on dark backgrounds
+        if self._should_invert(gray):
+            denoised = cv2.bitwise_not(denoised)
             
-            # Filter out low confidence text
-            text_parts = []
-            for i in range(len(data['text'])):
-                if int(data['conf'][i]) > 30:  # Only include text with >30% confidence
-                    text = data['text'][i].strip()
-                    if text:
-                        text_parts.append(text)
+        return denoised
+    
+    def _should_invert(self, gray_img):
+        """Check if image likely has light text on dark background"""
+        # Calculate average brightness
+        avg_brightness = np.mean(gray_img)
+        return avg_brightness < 127  # Dark background
+    
+    def extract_widget_title(self, ocr_text: str) -> str:
+        """Extract widget title from OCR text using improved algorithm"""
+        # Look for common title patterns
+        if not ocr_text:
+            return "Unknown Widget"
             
-            return ' '.join(text_parts)
-        except Exception as e:
-            print(f"OCR Error: {e}")
-            return ""
-    
-    def extract_numeric_values(self, text: str) -> Dict[str, str]:
-        """Extract numeric values and percentages from text"""
-        values = {}
+        # Try to find a title at the start of the text
+        lines = ocr_text.split('\n')
+        if lines and len(lines[0]) > 2 and len(lines[0]) < 50:
+            # Check if first line doesn't contain numbers with units
+            if not re.search(r'\d+\s*[%GMKBmbpsgtc/]', lines[0]):
+                return lines[0].strip()
         
-        # Pattern for percentages
-        percent_pattern = r'(\d+(?:\.\d+)?)\s*%'
-        percentages = re.findall(percent_pattern, text)
-        
-        # Pattern for numbers with units (KB, MB, GB, etc.)
-        unit_pattern = r'(\d+(?:\.\d+)?)\s*(KB|MB|GB|TB|ms|s|m|h|req/s|ops/s)'
-        units = re.findall(unit_pattern, text, re.IGNORECASE)
-        
-        # Pattern for plain numbers
-        number_pattern = r'\b(\d+(?:\.\d+)?)\b'
-        numbers = re.findall(number_pattern, text)
-        
-        # Try to identify min, max, current values
-        if percentages:
-            if len(percentages) >= 3:
-                values['min'] = f"{min(map(float, percentages))}%"
-                values['max'] = f"{max(map(float, percentages))}%"
-                values['current'] = f"{percentages[-1]}%"
-            elif len(percentages) == 1:
-                values['current'] = f"{percentages[0]}%"
-        
-        if units:
-            # Take the most recent unit value as current
-            if units:
-                values['current'] = f"{units[-1][0]} {units[-1][1]}"
-        
-        return values
-    
-    def detect_trends(self, text: str) -> str:
-        """Detect trend indicators in the text"""
-        text_lower = text.lower()
-        
-        # Trend keywords
-        spike_indicators = ['spike', 'spiking', 'peak', 'surge', 'sudden increase']
-        rising_indicators = ['rising', 'increasing', 'growing', 'up', 'higher']
-        falling_indicators = ['falling', 'decreasing', 'dropping', 'down', 'lower']
-        stable_indicators = ['stable', 'steady', 'constant', 'flat']
-        
-        for indicator in spike_indicators:
-            if indicator in text_lower:
-                return "Spiking"
-        
-        for indicator in rising_indicators:
-            if indicator in text_lower:
-                return "Rising"
-        
-        for indicator in falling_indicators:
-            if indicator in text_lower:
-                return "Falling"
-        
-        for indicator in stable_indicators:
-            if indicator in text_lower:
-                return "Stable"
-        
-        return "Unknown"
-    
-    def extract_time_info(self, text: str) -> str:
-        """Extract time information from text"""
-        # Pattern for time (HH:MM AM/PM)
-        time_pattern = r'(\d{1,2}:\d{2}\s*(?:AM|PM)?)'
-        times = re.findall(time_pattern, text, re.IGNORECASE)
-        
-        if times:
-            return times[-1]  # Return the last found time
-        
-        return ""
-    
-    def extract_widget_title(self, text: str) -> str:
-        """Extract likely widget title from text"""
-        lines = text.split('\n')
-        
-        # Common Grafana widget titles
-        common_titles = [
-            'CPU Usage', 'Memory Usage', 'Disk Usage', 'Network Traffic',
-            'Response Time', 'Throughput', 'Error Rate', 'Load Average',
-            'Database Connections', 'Cache Hit Rate', 'Queue Length'
+        # Look for typical widget title formats
+        title_patterns = [
+            r'([A-Z][A-Za-z\s]{2,25}):',  # Title followed by colon
+            r'([A-Z][A-Za-z\s]{2,25}) \d',  # Title followed by number
+            r'([A-Z][A-Za-z\s/]{2,25}) \(',  # Title followed by parenthesis
+            r'([A-Z][A-Za-z\s-]{2,30})$'  # Title at end of line
         ]
         
-        # Look for exact matches first
-        for line in lines:
-            line_clean = line.strip()
-            for title in common_titles:
-                if title.lower() in line_clean.lower():
-                    return title
+        for pattern in title_patterns:
+            match = re.search(pattern, ocr_text)
+            if match:
+                return match.group(1).strip()
         
-        # If no exact match, return the first non-empty line that looks like a title
+        # If no pattern matches, return first non-empty line under 50 chars
         for line in lines:
-            line_clean = line.strip()
-            if len(line_clean) > 3 and len(line_clean) < 50 and not re.match(r'^\d', line_clean):
-                return line_clean
-        
+            line = line.strip()
+            if line and len(line) < 50:
+                return line
+                
         return "Unknown Widget"
     
     def process_screenshot(self, image_bytes: bytes, category: str) -> Dict[str, Any]:
@@ -212,6 +214,7 @@ class GrafanaOCR:
             }
             
         except Exception as e:
+            logger.error(f"Error processing screenshot: {e}")
             return {
                 "widget_name": "Error",
                 "category": category,
@@ -227,7 +230,7 @@ class GrafanaOCR:
 
 # Initialize processors
 ocr_processor = GrafanaOCR()
-multi_widget_detector = MultiWidgetDetector()
+multi_widget_detector = MultiWidgetDetector(use_google_vision=True, use_vision_llm=True)
 llm_analyzer = GrafanaAnalysisLLM()
 report_generator = MarkdownReportGenerator()
 excel_generator = ExcelReportGenerator()
@@ -236,548 +239,251 @@ email_service = EmailNotificationService()
 @app.post("/upload/")
 async def upload_screenshots(
     infra_screenshot: UploadFile = File(...),
-    system_screenshot: UploadFile = File(...),
+    system_screenshot: UploadFile = File(None),
     date: str = Form(...),
-    enable_llm_analysis: bool = Form(default=True),
-    enable_multi_widget: bool = Form(default=True),
-    send_email: bool = Form(default=False)
+    enable_llm_analysis: bool = Form(True),
+    enable_multi_widget: bool = Form(True),
+    background_tasks: BackgroundTasks = None
 ):
-    """
-    Upload and process Grafana screenshots to extract widget details with optional LLM analysis
-    """
+    logger.info("="*60)
+    logger.info("UPLOAD ENDPOINT CALLED")
+    logger.info("="*60)
+    logger.info(f"Date: {date}")
+    logger.info(f"LLM Analysis: {enable_llm_analysis}")
+    logger.info(f"Multi-widget: {enable_multi_widget}")
+    logger.info(f"Infra file: {infra_screenshot.filename}")
+    logger.info(f"System file: {system_screenshot.filename if system_screenshot else 'None'}")
     try:
-        # Validate file types
-        allowed_types = ['image/jpeg', 'image/jpg', 'image/png', 'image/gif']
-        
-        if infra_screenshot.content_type not in allowed_types:
-            raise HTTPException(status_code=400, detail="Invalid file type for infrastructure screenshot")
-        
-        if system_screenshot.content_type not in allowed_types:
-            raise HTTPException(status_code=400, detail="Invalid file type for system screenshot")
-        
-        # Read file contents
+        # Process infrastructure screenshot
         infra_content = await infra_screenshot.read()
-        system_content = await system_screenshot.read()
-        
-        # Process screenshots
+        infra_img = cv2.imdecode(np.frombuffer(infra_content, np.uint8), cv2.IMREAD_COLOR)
+        # Process system screenshot if provided
+        system_img = None
+        if system_screenshot:
+            system_content = await system_screenshot.read()
+            system_img = cv2.imdecode(np.frombuffer(system_content, np.uint8), cv2.IMREAD_COLOR)
+        # Extract widget data
         all_widgets = []
         processing_results = {}
-        
-        # Process infrastructure screenshot
         if enable_multi_widget:
-            infra_image = np.array(Image.open(io.BytesIO(infra_content)))
-            infra_widgets = multi_widget_detector.process_screenshot(infra_image, "Infrastructure")
+            detector = MultiWidgetDetector({
+                "min_widget_area": 1500,  # Lowered from 2000 to detect smaller widgets
+                "min_aspect_ratio": 0.1,  # More permissive aspect ratio
+                "max_aspect_ratio": 10.0,  # More permissive aspect ratio
+                "edge_detection_threshold1": 40,
+                "edge_detection_threshold2": 130,
+                "min_contour_area": 3000,  # Lowered from 8000 to detect smaller widgets
+                "ocr_confidence_threshold": 60,  # Keep high for quality text
+                "dilation_iterations": 1
+            }, use_google_vision=True, use_vision_llm=True)
+            # Process infrastructure screenshot
+            try:
+                logger.info("Processing infrastructure screenshot for widget detection...")
+                infra_widgets = detector.process_screenshot(infra_img, "Infrastructure")
+                logger.info(f"Infrastructure processing completed. Found {len(infra_widgets)} widgets.")
+                for i, widget in enumerate(infra_widgets[:5]):  # Log first 5 for debugging
+                    logger.info(f"  Infra Widget {i+1}: {widget.widget_name} - Value: {widget.current_value}")
+            except Exception as e:
+                logger.error(f"Infra widget extraction error: {e}")
+                infra_widgets = []
+            logger.info(f"Extracted {len(infra_widgets)} widgets from infrastructure screenshot")
             all_widgets.extend(infra_widgets)
             processing_results["infrastructure"] = {
-                "method": "multi_widget_detection",
-                "widgets_found": len(infra_widgets),
-                "widgets": [asdict_widget(w) for w in infra_widgets]
+                "widgets_detected": len(infra_widgets),
+                "widgets_with_data": len([w for w in infra_widgets if w.current_value])
             }
-        else:
-            # Fallback to single widget processing
-            infra_result = ocr_processor.process_screenshot(infra_content, "Infrastructure")
-            processing_results["infrastructure"] = {
-                "method": "single_widget_ocr",
-                "widgets_found": 1,
-                "widgets": [infra_result]
-            }
-        
-        # Process system screenshot
-        if enable_multi_widget:
-            system_image = np.array(Image.open(io.BytesIO(system_content)))
-            system_widgets = multi_widget_detector.process_screenshot(system_image, "System")
-            all_widgets.extend(system_widgets)
-            processing_results["system"] = {
-                "method": "multi_widget_detection",
-                "widgets_found": len(system_widgets),
-                "widgets": [asdict_widget(w) for w in system_widgets]
-            }
-        else:
-            # Fallback to single widget processing
-            system_result = ocr_processor.process_screenshot(system_content, "System")
-            processing_results["system"] = {
-                "method": "single_widget_ocr",
-                "widgets_found": 1,
-                "widgets": [system_result]
-            }
-        
-        # Prepare response
-        response = {
-            "upload_date": date,
-            "processed_at": datetime.now().isoformat(),
-            "processing_results": processing_results,
-            "summary": {
-                "total_widgets": len(all_widgets),
-                "widgets_with_trends": sum(1 for w in all_widgets if w.trend != "Unknown"),
-                "widgets_with_spikes": sum(1 for w in all_widgets if "spike" in w.trend.lower())
-            }
-        }
-        
-        # Add LLM analysis if requested
-        if enable_llm_analysis and all_widgets:
-            try:
-                # Convert ExtractedWidget objects to WidgetData for LLM
-                widget_data_list = []
-                for widget in all_widgets:
-                    widget_data = WidgetData(
-                        widget_name=widget.widget_name,
-                        category=widget.category,
-                        min_value=widget.min_value,
-                        max_value=widget.max_value,
-                        current_value=widget.current_value,
-                        trend=widget.trend,
-                        spike_time=widget.spike_time,
-                        comments=widget.comments,
-                        raw_ocr_text=widget.raw_text,
-                        extracted_at=widget.extracted_at
-                    )
-                    widget_data_list.append(widget_data)
-                
-                # Perform LLM analysis
-                analysis_result = llm_analyzer.analyze_widgets(widget_data_list)
-                
-                if analysis_result["success"]:
-                    # Generate markdown report
-                    report_data = report_generator.generate_report(analysis_result, widget_data_list)
-                    
-                    # Save report to file
-                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                    report_filename = f"grafana_analysis_{timestamp}.md"
-                    report_path = REPORTS_DIR / report_filename
-                    
-                    with open(report_path, "w", encoding="utf-8") as f:
-                        f.write(report_data["markdown"])
-                    
-                    # Generate Excel report
-                    excel_file = None
-                    try:
-                        excel_file = excel_generator.generate_excel_report(analysis_result, widget_data_list)
-                        excel_filename = os.path.basename(excel_file)
-                    except Exception as e:
-                        print(f"Excel generation failed: {e}")
-                        excel_file = None
-                    
-                    response["llm_analysis"] = {
-                        "success": True,
-                        "analysis_summary": report_data["summary"],
-                        "report_file": str(report_path),
-                        "download_url": f"/download_report/{report_filename}",
-                        "excel_file": excel_file,
-                        "excel_download_url": f"/download_excel/{excel_filename}" if excel_file else None,
-                        "structured_analysis": analysis_result["analysis"]["structured_data"],
-                        "model_used": analysis_result["analysis"]["model_used"],
-                        "tokens_used": analysis_result["analysis"]["tokens_used"]
-                    }
-                    
-                    # Send email notification if requested
-                    if send_email:
-                        try:
-                            # Convert widgets to proper format for email
-                            email_widgets = []
-                            for widget in all_widgets:
-                                if hasattr(widget, 'widget_name'):
-                                    email_widgets.append(widget)
-                                else:
-                                    # Convert dict to object-like structure
-                                    widget_obj = type('Widget', (), widget)()
-                                    email_widgets.append(widget_obj)
-                            
-                            email_success = email_service.send_analysis_report(
-                                analysis_result=analysis_result,
-                                widgets_data=email_widgets,
-                                excel_file=excel_file,
-                                markdown_file=str(report_path)
-                            )
-                            
-                            response["email_notification"] = {
-                                "success": email_success,
-                                "message": "Email sent successfully" if email_success else "Email sending failed"
-                            }
-                            
-                            # Check for critical issues and send alert
-                            structured_data = analysis_result["analysis"]["structured_data"]
-                            critical_issues = structured_data.get("issues", [])
-                            if critical_issues and len(critical_issues) > 0:
-                                alert_success = email_service.send_critical_alert(
-                                    critical_issues=critical_issues,
-                                    immediate_actions=structured_data.get("recommendations", {}).get("immediate", [])
-                                )
-                                response["critical_alert"] = {
-                                    "success": alert_success,
-                                    "message": "Critical alert sent" if alert_success else "Critical alert failed"
-                                }
-                        
-                        except Exception as email_error:
-                            response["email_notification"] = {
-                                "success": False,
-                                "error": str(email_error),
-                                "message": "Email notification failed"
-                            }
-                else:
-                    response["llm_analysis"] = {
-                        "success": False,
-                        "error": analysis_result["error"],
-                        "message": "LLM analysis failed - check API key configuration"
-                    }
-                    
-            except Exception as e:
-                response["llm_analysis"] = {
-                    "success": False,
-                    "error": str(e),
-                    "message": "LLM analysis encountered an error"
+            # Process system screenshot if provided
+            if system_img is not None:
+                try:
+                    logger.info("Processing system screenshot for widget detection...")
+                    system_widgets = detector.process_screenshot(system_img, "System")
+                    logger.info(f"System processing completed. Found {len(system_widgets)} widgets.")
+                    for i, widget in enumerate(system_widgets[:5]):  # Log first 5 for debugging
+                        logger.info(f"  System Widget {i+1}: {widget.widget_name} - Value: {widget.current_value}")
+                except Exception as e:
+                    logger.error(f"System widget extraction error: {e}")
+                    system_widgets = []
+                logger.info(f"Extracted {len(system_widgets)} widgets from system screenshot")
+                all_widgets.extend(system_widgets)
+                processing_results["system"] = {
+                    "widgets_detected": len(system_widgets),
+                    "widgets_with_data": len([w for w in system_widgets if w.current_value])
                 }
-        
-        return JSONResponse(content=response)
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Processing error: {str(e)}")
-
-def asdict_widget(widget: ExtractedWidget) -> Dict[str, Any]:
-    """Convert ExtractedWidget to dictionary"""
-    return {
-        "widget_name": widget.widget_name,
-        "category": widget.category,
-        "min": widget.min_value,
-        "max": widget.max_value,
-        "current": widget.current_value,
-        "trend": widget.trend,
-        "spike_time": widget.spike_time,
-        "comments": widget.comments,
-        "confidence": widget.confidence,
-        "raw_text": widget.raw_text,
-        "extracted_at": widget.extracted_at
-    }
-
-@app.get("/download_report/{filename}")
-async def download_report(filename: str):
-    """Download a generated analysis report"""
-    report_path = REPORTS_DIR / filename
-    
-    if not report_path.exists():
-        raise HTTPException(status_code=404, detail="Report file not found")
-    
-    return FileResponse(
-        path=str(report_path),
-        filename=filename,
-        media_type='text/markdown'
-    )
-
-@app.get("/download_excel/{filename}")
-async def download_excel(filename: str):
-    """Download a generated Excel report"""
-    excel_path = REPORTS_DIR / filename
-    
-    if not excel_path.exists():
-        raise HTTPException(status_code=404, detail="Excel file not found")
-    
-    return FileResponse(
-        path=str(excel_path),
-        filename=filename,
-        media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-    )
-
-@app.post("/send_email/")
-async def send_email_notification(
-    recipients: List[str] = [],
-    report_file: str = "",
-    excel_file: str = "",
-    critical_only: bool = False
-):
-    """
-    Send email notification with analysis reports
-    """
-    try:
-        if not recipients:
-            raise HTTPException(status_code=400, detail="No recipients provided")
-        
-        # Convert email strings to EmailRecipient objects
-        email_recipients = [EmailRecipient(email=email.strip(), type="to") for email in recipients]
-        
-        # Check if files exist
-        report_path = REPORTS_DIR / report_file if report_file else None
-        excel_path = REPORTS_DIR / excel_file if excel_file else None
-        
-        if report_path and not report_path.exists():
-            raise HTTPException(status_code=404, detail="Report file not found")
-        
-        if excel_path and not excel_path.exists():
-            raise HTTPException(status_code=404, detail="Excel file not found")
-        
-        # Mock analysis result for email (in real scenario, this would be stored/retrieved)
-        mock_analysis = {
-            "success": True,
-            "analysis": {
-                "structured_data": {
-                    "performance_score": 7.5,
-                    "issues": ["Sample critical issue"] if critical_only else [],
-                    "recommendations": {
-                        "immediate": ["Sample immediate action"],
-                        "short_term": ["Sample short-term action"]
-                    }
-                },
-                "model_used": "gpt-4o",
-                "tokens_used": 1500
-            }
-        }
-        
-        # Mock widget data
-        mock_widgets = [
-            type('Widget', (), {
-                'widget_name': f'Widget {i}',
-                'trend': 'Normal',
-                'category': 'Infrastructure'
-            })() for i in range(1, 26)
-        ]
-        
-        if critical_only:
-            # Send critical alert
-            success = email_service.send_critical_alert(
-                critical_issues=["Critical system alert from manual email"],
-                immediate_actions=["Review system immediately"],
-                recipients=email_recipients
-            )
-        else:
-            # Send analysis report
-            success = email_service.send_analysis_report(
-                analysis_result=mock_analysis,
-                widgets_data=mock_widgets,
-                excel_file=str(excel_path) if excel_path else None,
-                markdown_file=str(report_path) if report_path else None,
-                recipients=email_recipients
-            )
-        
-        return {
-            "success": success,
-            "message": "Email sent successfully" if success else "Email sending failed",
-            "recipients": len(email_recipients)
-        }
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Email sending error: {str(e)}")
-
-@app.get("/email_config/")
-async def get_email_config():
-    """
-    Get current email configuration status
-    """
-    try:
-        config_status = {
-            "smtp_configured": bool(os.getenv("EMAIL_SMTP_USERNAME") and os.getenv("EMAIL_SMTP_PASSWORD")),
-            "sendgrid_configured": bool(os.getenv("SENDGRID_API_KEY")),
-            "from_email": os.getenv("EMAIL_FROM", "noreply@yourcompany.com"),
-            "delivery_method": os.getenv("EMAIL_DELIVERY_METHOD", "smtp"),
-            "recipients_file_exists": os.path.exists("recipients.json"),
-            "config_file_exists": os.path.exists("email_config.json")
-        }
-        
-        # Load recipients count
-        if config_status["recipients_file_exists"]:
+            # Debug widgets extracted
+            for idx, widget in enumerate(all_widgets):
+                logger.info(f"Widget {idx+1}: {widget.widget_name} - {widget.category} - {widget.current_value}")
+                # Detailed debug for value extraction
+                logger.debug(f"  Raw OCR Text: {getattr(widget, 'raw_text', '')}")
+                logger.debug(f"    Extracted min: {getattr(widget, 'min_value', '')} | max: {getattr(widget, 'max_value', '')} | current: {getattr(widget, 'current_value', '')}")
+        # LLM analysis and report generation
+        analysis_result = {"success": True, "analysis": {}}
+        if enable_llm_analysis:
             try:
-                with open("recipients.json", 'r') as f:
-                    recipients = json.load(f)
-                    config_status["recipients_count"] = len(recipients)
-            except:
-                config_status["recipients_count"] = 0
-        else:
-            config_status["recipients_count"] = 0
-        
-        return config_status
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Config check error: {str(e)}")
-
-@app.post("/test_email/")
-async def test_email():
-    """
-    Send test email to verify configuration
-    """
-    try:
-        # Send test email using default recipients
-        success = email_service.send_critical_alert(
-            critical_issues=["This is a test email from Grafana Analysis System"],
-            immediate_actions=["No action required - this is a configuration test"],
-            recipients=None  # Use default recipients
-        )
-        
-        return {
-            "success": success,
-            "message": "Test email sent successfully" if success else "Test email failed",
-            "timestamp": datetime.now().isoformat()
-        }
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Test email error: {str(e)}")
-
-@app.get("/reports/")
-async def list_reports():
-    """List all available analysis reports"""
-    try:
-        reports = []
-        for report_file in REPORTS_DIR.glob("*.md"):
-            stat = report_file.stat()
-            reports.append({
-                "filename": report_file.name,
-                "created_at": datetime.fromtimestamp(stat.st_ctime).isoformat(),
-                "size_bytes": stat.st_size,
-                "download_url": f"/download_report/{report_file.name}"
-            })
-        
-        return {
-            "reports": sorted(reports, key=lambda r: r["created_at"], reverse=True),
-            "total_count": len(reports)
-        }
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error listing reports: {str(e)}")
-
-@app.post("/analyze_custom/")
-async def analyze_custom_widgets(widget_data: List[Dict[str, Any]]):
-    """
-    Analyze custom widget data using LLM (for testing or external data)
-    """
-    try:
-        # Convert input to WidgetData objects
-        widget_data_list = []
-        for data in widget_data:
-            widget_data_obj = WidgetData(
-                widget_name=data.get("widget_name", "Unknown"),
-                category=data.get("category", "System"),
-                min_value=data.get("min", ""),
-                max_value=data.get("max", ""),
-                current_value=data.get("current", ""),
-                trend=data.get("trend", "Unknown"),
-                spike_time=data.get("spike_time", ""),
-                comments=data.get("comments", ""),
-                raw_ocr_text=data.get("raw_text", ""),
-                extracted_at=datetime.now().isoformat()
-            )
-            widget_data_list.append(widget_data_obj)
-        
-        # Perform LLM analysis
-        analysis_result = llm_analyzer.analyze_widgets(widget_data_list)
-        
-        if analysis_result["success"]:
-            # Generate report
-            report_data = report_generator.generate_report(analysis_result, widget_data_list)
-            
-            # Save report
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            report_filename = f"custom_analysis_{timestamp}.md"
-            report_path = REPORTS_DIR / report_filename
-            
-            with open(report_path, "w", encoding="utf-8") as f:
-                f.write(report_data["markdown"])
-            
-            # Generate Excel report
-            excel_file = None
-            try:
-                excel_file = excel_generator.generate_excel_report(analysis_result, widget_data_list)
-                excel_filename = os.path.basename(excel_file)
+                analysis_result = llm_analyzer.analyze_widgets(all_widgets)
             except Exception as e:
-                print(f"Excel generation failed: {e}")
-                excel_file = None
+                logger.error(f"LLM analysis error: {e}")
+                analysis_result = {"success": False, "error": str(e), "analysis": {}}
+        # Fallback: Set category for infra widgets if missing or ambiguous
+        for widget in all_widgets:
+            if hasattr(widget, 'region') and hasattr(widget.region, 'x'):
+                # Heuristic: if widget.region.x is from infra_img (first batch), set category if missing
+                if widget.category is None or _normalize_category(widget.category) not in ['infrastructure', 'system']:
+                    widget.category = 'infrastructure'
+        # Debug logging: print all widget names and categories before Excel generation
+        logger.info('Widget summary before Excel generation:')
+        for idx, widget in enumerate(all_widgets):
+            logger.info(f"Widget {idx+1}: {getattr(widget, 'widget_name', '')} | Category: {getattr(widget, 'category', '')}")
+        
+        # Generate Excel report using Structured Data First Approach
+        excel_file = None
+        try:
+            logger.info("Using Structured Data First Approach for Excel generation")
             
-            return {
-                "success": True,
-                "analysis_summary": report_data["summary"],
-                "report_file": str(report_path),
-                "download_url": f"/download_report/{report_filename}",
-                "excel_file": excel_file,
-                "excel_download_url": f"/download_excel/{excel_filename}" if excel_file else None,
-                "structured_analysis": analysis_result["analysis"]["structured_data"]
-            }
-        else:
-            return {
-                "success": False,
-                "error": analysis_result["error"]
-            }
+            # Initialize structured data processor
+            structured_processor = StructuredDataProcessor()
             
+            # Convert WidgetData objects to StructuredWidget objects
+            structured_widgets = []
+            infra_count = 0
+            system_count = 0
+            
+            for widget in all_widgets:
+                # Create structured widget from WidgetData with all required parameters
+                # Use the structured data processor to convert widgets properly
+                try:
+                    # Create a default WidgetRegion if not present
+                    # Create a default region for widgets without region info
+                    default_region = WidgetRegion(
+                        x=0, y=0, width=300, height=150, area=45000, confidence=0.85
+                    )
+                    
+                    # Use the processor's conversion method instead of direct instantiation
+                    extracted_widget = ExtractedWidget(
+                        widget_name=getattr(widget, 'widget_name', 'Unknown Widget'),
+                        category=getattr(widget, 'category', 'Unknown'),
+                        min_value=getattr(widget, 'min_value', 'N/A'),
+                        max_value=getattr(widget, 'max_value', 'N/A'),
+                        current_value=getattr(widget, 'current_value', 'N/A'),
+                        trend=getattr(widget, 'trend', 'Unknown'),
+                        spike_time=getattr(widget, 'spike_time', ''),
+                        comments=getattr(widget, 'comments', ''),
+                        raw_text=getattr(widget, 'raw_text', ''),
+                        confidence=0.85,
+                        region=default_region,  # Use default region instead of None
+                        extracted_at=getattr(widget, 'extracted_at', datetime.now().isoformat())
+                    )
+                    
+                    # Determine dashboard type
+                    dashboard_type = 'infrastructure' if _normalize_category(getattr(widget, 'category', '')) == 'infrastructure' else 'system'
+                    
+                    # Convert using processor method
+                    structured_widgets_batch = structured_processor._convert_to_structured_widgets([extracted_widget], dashboard_type)
+                    if structured_widgets_batch:
+                        structured_widgets.extend(structured_widgets_batch)
+                        
+                        # Count widgets by type
+                        for sw in structured_widgets_batch:
+                            if sw.dashboard_type == 'infrastructure':
+                                infra_count += 1
+                            else:
+                                system_count += 1
+                except Exception as widget_error:
+                    logger.error(f"Error converting widget {getattr(widget, 'widget_name', 'Unknown')}: {widget_error}")
+                    continue
+            
+            logger.info(f"Converted {len(structured_widgets)} widgets: {infra_count} infrastructure, {system_count} system")
+            
+            # Save structured data to JSON file (like the demo file)
+            try:
+                from structured_data_processor import StructuredDataResult
+                
+                # Create structured data result
+                structured_data_result = StructuredDataResult(
+                    timestamp=datetime.now().isoformat(),
+                    processing_method="screenshot_upload_structured_data_first",
+                    total_widgets=len(structured_widgets),
+                    infrastructure_widgets=[w for w in structured_widgets if w.dashboard_type == 'infrastructure'],
+                    system_widgets=[w for w in structured_widgets if w.dashboard_type == 'system'],
+                    summary_stats={
+                        "total_widgets": len(structured_widgets),
+                        "infrastructure_count": infra_count,
+                        "system_count": system_count,
+                        "status_breakdown": {
+                            "Critical": len([w for w in structured_widgets if w.status == 'Critical']),
+                            "Warning": len([w for w in structured_widgets if w.status == 'Warning']),
+                            "Info": len([w for w in structured_widgets if w.status == 'Info']),
+                            "OK": len([w for w in structured_widgets if w.status == 'OK'])
+                        },
+                        "critical_widgets": [w.widget_name for w in structured_widgets if w.status == 'Critical'],
+                        "warning_widgets": [w.widget_name for w in structured_widgets if w.status == 'Warning']
+                    },
+                    processing_metadata={
+                        "demo_mode": False,
+                        "processing_duration": 2.0,  # Estimate
+                        "validation_enabled": True,
+                        "extraction_method": "screenshot_upload_structured_data_first"
+                    }
+                )
+                
+                # Save structured data to JSON file
+                structured_data_filename = f"structured_data_upload_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+                structured_data_filepath = os.path.join("./reports", structured_data_filename)
+                
+                # Convert to dict for JSON serialization
+                structured_data_dict = asdict(structured_data_result)
+                
+                with open(structured_data_filepath, 'w', encoding='utf-8') as f:
+                    json.dump(structured_data_dict, f, indent=2, ensure_ascii=False)
+                
+                logger.info(f"Structured data saved to: {structured_data_filepath}")
+                
+            except Exception as save_error:
+                logger.error(f"Error saving structured data file: {save_error}")
+            
+            # Generate Excel using structured approach
+            excel_file = excel_generator.generate_excel_from_structured_data(
+                structured_widgets, 
+                infra_count=infra_count, 
+                system_count=system_count
+            )
+            
+            logger.info(f"Structured Excel report generated: {excel_file}")
+            
+        except Exception as e:
+            logger.error(f"Structured Excel generation error: {e}")
+            import traceback
+            logger.error(traceback.format_exc())
+            excel_file = None
+        # Save Excel file path for download
+        excel_filename = os.path.basename(excel_file) if excel_file else None
+        excel_download_url = f"/download/{excel_filename}" if excel_filename else None
+        # Send email in background
+        if excel_file:
+            if background_tasks is not None:
+                background_tasks.add_task(email_service.send_analysis_report, analysis_result, all_widgets, excel_file)
+            else:
+                # fallback: send synchronously (should not block in production)
+                email_service.send_analysis_report(analysis_result, all_widgets, excel_file)
+        # Return JSON response
+        return JSONResponse({
+            "success": True if excel_file else False,
+            "excel_download_url": excel_download_url,
+            "processing_results": processing_results,
+            "error": None if excel_file else "Excel report generation failed"
+        })
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Analysis error: {str(e)}")
+        logger.error(f"Error in upload_screenshots: {e}")
+        return JSONResponse({
+            "success": False,
+            "excel_download_url": None,
+            "processing_results": {},
+            "error": str(e)
+        }, status_code=500)
 
-@app.get("/")
-async def root():
-    """API information endpoint"""
-    return {
-        "message": "Grafana Screenshot OCR & LLM Analysis API",
-        "version": "2.0.0",
-        "features": [
-            "Multi-widget OCR detection",
-            "LLM-powered analysis",
-            "Markdown report generation",
-            "Custom widget analysis"
-        ],
-        "endpoints": {
-            "upload": "/upload/ - Upload screenshots for analysis",
-            "reports": "/reports/ - List generated reports",
-            "download": "/download_report/{filename} - Download report",
-            "custom": "/analyze_custom/ - Analyze custom widget data"
-        }
-    }
-
-@app.get("/health")
-async def health():
-    """Detailed health check"""
-    try:
-        health_status = {
-            "status": "healthy",
-            "timestamp": datetime.now().isoformat(),
-            "components": {}
-        }
-        
-        # Test OCR availability
-        try:
-            tesseract_version = pytesseract.get_tesseract_version()
-            health_status["components"]["tesseract"] = {
-                "status": "healthy",
-                "version": str(tesseract_version)
-            }
-        except Exception as e:
-            health_status["components"]["tesseract"] = {
-                "status": "unhealthy",
-                "error": str(e)
-            }
-            health_status["status"] = "degraded"
-        
-        # Test LLM availability (without making API call)
-        try:
-            llm_test = GrafanaAnalysisLLM()
-            api_key_configured = bool(os.getenv("OPENAI_API_KEY"))
-            health_status["components"]["llm"] = {
-                "status": "configured" if api_key_configured else "not_configured",
-                "api_key_set": api_key_configured
-            }
-        except Exception as e:
-            health_status["components"]["llm"] = {
-                "status": "error",
-                "error": str(e)
-            }
-        
-        # Test file system
-        try:
-            test_file = REPORTS_DIR / "health_check.tmp"
-            test_file.write_text("test")
-            test_file.unlink()
-            health_status["components"]["file_system"] = {
-                "status": "healthy",
-                "reports_dir": str(REPORTS_DIR)
-            }
-        except Exception as e:
-            health_status["components"]["file_system"] = {
-                "status": "unhealthy",
-                "error": str(e)
-            }
-            health_status["status"] = "degraded"
-        
-        return health_status
-        
-    except Exception as e:
-        return {
-            "status": "unhealthy",
-            "error": str(e),
-            "message": "Health check failed"
-        }
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+# Add a download endpoint for Excel files if not present
+@app.get("/download/{filename}")
+def download_excel(filename: str):
+    file_path = os.path.join("./reports", filename)
+    if not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(file_path, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename=filename)

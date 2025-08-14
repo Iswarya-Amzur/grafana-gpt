@@ -224,7 +224,7 @@ def test_widget_data_class():
 
 def test_multi_widget_detector():
     """Test MultiWidgetDetector class"""
-    detector = MultiWidgetDetector()
+    detector = MultiWidgetDetector(use_google_vision=True)
     
     # Test with a simple test image
     test_img = np.ones((400, 600, 3), dtype=np.uint8) * 255

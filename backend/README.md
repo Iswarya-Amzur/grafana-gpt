@@ -286,7 +286,7 @@ You are a Senior DevOps Engineer analyzing Grafana metrics...
 ### Multi-Widget Detection Tuning
 ```python
 # Adjust detection parameters
-detector = MultiWidgetDetector()
+detector = MultiWidgetDetector(use_google_vision=True)
 detector.widget_categories['custom'] = {
     'patterns': ['custom_metric', 'special_widget'],
     'category': 'Custom'

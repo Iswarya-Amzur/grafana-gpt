@@ -292,14 +292,23 @@ class EmailNotificationService:
             structured_data = analysis_data.get("structured_data", {})
             
             # Prepare template variables
+            total_widgets = len(widgets_data)
+            excel_summary = f"Total widgets processed: {total_widgets}. "
+            if structured_data:
+                excel_summary += f"Critical: {structured_data.get('status_breakdown', {}).get('Critical', 0)}, "
+                excel_summary += f"Warning: {structured_data.get('status_breakdown', {}).get('Warning', 0)}, "
+                excel_summary += f"Info: {structured_data.get('status_breakdown', {}).get('Info', 0)}, "
+                excel_summary += f"OK: {structured_data.get('status_breakdown', {}).get('OK', 0)}. "
+            else:
+                excel_summary += "No detailed status breakdown available."
             template_vars = {
                 "report_date": datetime.now().strftime("%Y-%m-%d"),
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "total_widgets": len(widgets_data),
+                "total_widgets": total_widgets,
                 "performance_score": structured_data.get("performance_score", 0),
                 "critical_issues": len(structured_data.get("issues", [])),
                 "widgets_with_issues": sum(1 for w in widgets_data if hasattr(w, 'trend') and w.trend in ['Spiking', 'Critical']),
-                "analysis_summary": self._generate_summary(analysis_result),
+                "analysis_summary": excel_summary,
                 "immediate_actions": structured_data.get("recommendations", {}).get("immediate", []),
                 "short_term_actions": structured_data.get("recommendations", {}).get("short_term", []),
                 "critical_issues_list": structured_data.get("issues", []),
@@ -414,29 +423,37 @@ class EmailNotificationService:
         Send email via SMTP (Gmail)
         """
         try:
-            # Create message
-            msg = MIMEMultipart()
+            # Create message with alternative (plain + html)
+            msg = MIMEMultipart('alternative')
             msg['From'] = from_email or f"{self.config.from_name} <{self.config.from_email}>"
             msg['Subject'] = subject
-            
+
             # Set priority
             if priority == "high":
                 msg['X-Priority'] = '1'
                 msg['X-MSMail-Priority'] = 'High'
-            
+
             # Add recipients
             to_emails = [r.email for r in recipients if r.type == 'to']
             cc_emails = [r.email for r in recipients if r.type == 'cc']
             bcc_emails = [r.email for r in recipients if r.type == 'bcc']
-            
+
             if to_emails:
                 msg['To'] = ', '.join(to_emails)
             if cc_emails:
                 msg['Cc'] = ', '.join(cc_emails)
-            
-            # Add HTML content
+
+            # Generate plain-text version from HTML (basic strip tags)
+            import re
+            def html_to_text(html):
+                # Remove HTML tags for a basic plain-text fallback
+                text = re.sub('<[^<]+?>', '', html)
+                return text
+
+            plain_text = html_to_text(html_content)
+            msg.attach(MIMEText(plain_text, 'plain'))
             msg.attach(MIMEText(html_content, 'html'))
-            
+
             # Add attachments
             if attachments:
                 for attachment in attachments:
@@ -450,20 +467,20 @@ class EmailNotificationService:
                                 f'attachment; filename= {attachment.get("filename", os.path.basename(attachment["file_path"]))}'
                             )
                             msg.attach(part)
-            
+
             # Send email
             server = smtplib.SMTP(self.config.smtp_server, self.config.smtp_port)
             if self.config.use_tls:
                 server.starttls()
             server.login(self.config.smtp_username, self.config.smtp_password)
-            
+
             all_recipients = to_emails + cc_emails + bcc_emails
             server.sendmail(self.config.from_email, all_recipients, msg.as_string())
             server.quit()
-            
+
             self.logger.info(f"Email sent via SMTP to {len(all_recipients)} recipients")
             return True
-            
+
         except Exception as e:
             self.logger.error(f"SMTP email failed: {str(e)}")
             return False
@@ -632,3 +649,5 @@ def test_email_notification():
 
 if __name__ == "__main__":
     test_email_notification()
+
+# (Removed invalid JSX/React code. If you need a frontend button, place this code in a .js/.jsx/.tsx file.)
